@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# IDE / Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Upgrade logs
+backend/.github/java-upgrade/
