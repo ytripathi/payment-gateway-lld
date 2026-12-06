@@ -1,13 +1,26 @@
-import React, { useState, useEffect } from 'react';
+import { useState } from 'react';
+import {
+  mockInitiatePayment,
+  mockProcessWebhook,
+  mockRefundPayment,
+  mockGetLedgerEntries,
+} from './mockGateway';
 
-const API_BASE_URL = 'http://localhost:8080/api/v1';
+const CONFIGURED_API_URL = import.meta.env.VITE_API_BASE_URL;
+const API_BASE_URL = CONFIGURED_API_URL || 'http://localhost:8080/api/v1';
+const IS_LOCALHOST =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+const DEFAULT_SANDBOX_MODE = !CONFIGURED_API_URL && !IS_LOCALHOST;
 
 export default function App() {
+  const [sandboxMode, setSandboxMode] = useState(DEFAULT_SANDBOX_MODE);
+
   // Payment Form State
   const [amount, setAmount] = useState(1500); // Stored in major unit in UI, converted to paise/cents for API
-  const [currency, setCurrency] = useState('INR');
+  const [currency] = useState('INR');
   const [paymentMethod, setPaymentMethod] = useState('CARD');
-  
+
   // Payment Details
   const [cardNumber, setCardNumber] = useState('4111222233334444');
   const [expiry, setExpiry] = useState('12/28');
@@ -15,29 +28,47 @@ export default function App() {
   const [upiId, setUpiId] = useState('user@okaxis');
 
   // LLD Concepts State
-  const [idempotencyKey, setIdempotencyKey] = useState('');
+  const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
   const [transaction, setTransaction] = useState(null);
+  const [ledgerEntries, setLedgerEntries] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [logs, setLogs] = useState([]);
-
-  // Generate a new Idempotency Key for a fresh order
-  const generateNewOrder = () => {
-    const newKey = crypto.randomUUID();
-    setIdempotencyKey(newKey);
-    setTransaction(null);
-    addLog('SYSTEM', `Generated new Idempotency-Key: ${newKey}`);
-  };
-
-  useEffect(() => {
-    generateNewOrder();
-  }, []);
+  const [logs, setLogs] = useState(() => [
+    {
+      time: new Date().toLocaleTimeString(),
+      source: 'SYSTEM',
+      message: 'Sandbox initialized. Ready to process payments.',
+      data: null,
+    },
+  ]);
 
   const addLog = (source, message, data = null) => {
     const time = new Date().toLocaleTimeString();
     setLogs((prev) => [{ time, source, message, data }, ...prev]);
   };
 
-  // Step 1: Initiate Payment (Calls Spring Boot POST /payments)
+  // Generate a new Idempotency Key for a fresh order
+  const generateNewOrder = () => {
+    const newKey = crypto.randomUUID();
+    setIdempotencyKey(newKey);
+    setTransaction(null);
+    setLedgerEntries([]);
+    addLog('SYSTEM', `Generated new Idempotency-Key: ${newKey}`);
+  };
+
+  const toggleMode = () => {
+    const nextMode = !sandboxMode;
+    setSandboxMode(nextMode);
+    setTransaction(null);
+    setLedgerEntries([]);
+    addLog(
+      'SYSTEM',
+      nextMode
+        ? 'Switched to In-Browser Sandbox Mode (mirrors Spring Boot LLD patterns)'
+        : `Switched to Spring Boot Backend Mode (${API_BASE_URL})`
+    );
+  };
+
+  // Step 1: Initiate Payment (POST /payments)
   const handleInitiatePayment = async (e) => {
     e.preventDefault();
     setLoading(true);
@@ -56,29 +87,48 @@ export default function App() {
           : { upiId },
     };
 
-    addLog('FRONTEND -> BACKEND', `POST /payments (Idempotency-Key: ${idempotencyKey})`, payload);
+    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
+    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
+    addLog(targetLabel, `POST /payments (Idempotency-Key: ${idempotencyKey})`, payload);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/payments`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Idempotency-Key': idempotencyKey,
-        },
-        body: JSON.stringify(payload),
-      });
+      let ok;
+      let data;
 
-      const data = await response.json();
-      setTransaction(data);
-      addLog('BACKEND -> FRONTEND', `Response Status: ${data.status}`, data);
-    } catch (error) {
-      addLog('ERROR', 'Failed to connect to Spring Boot backend. Is it running on port 8080?');
+      if (sandboxMode) {
+        const res = await mockInitiatePayment(idempotencyKey, payload);
+        ok = res.ok;
+        data = res.data;
+      } else {
+        const response = await fetch(`${API_BASE_URL}/payments`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Idempotency-Key': idempotencyKey,
+          },
+          body: JSON.stringify(payload),
+        });
+        ok = response.ok;
+        data = await response.json();
+      }
+
+      if (!ok) {
+        addLog('VALIDATION ERROR', data.message || 'Payment validation failed', data);
+      } else {
+        setTransaction(data);
+        addLog(sourceLabel, `Response Status: ${data.status}`, data);
+      }
+    } catch {
+      addLog(
+        'ERROR',
+        `Failed to connect to Spring Boot backend (${API_BASE_URL}). Start it locally or switch to Browser Sandbox Mode.`
+      );
     } finally {
       setLoading(false);
     }
   };
 
-  // Step 2: Simulate Bank Webhook Callback (Calls Spring Boot POST /webhooks/bank)
+  // Step 2: Simulate Bank Webhook Callback (POST /webhooks/bank)
   const handleSimulateBankWebhook = async (bankStatus) => {
     if (!transaction) return;
     setLoading(true);
@@ -89,19 +139,35 @@ export default function App() {
       status: bankStatus, // 'SUCCESS' or 'FAILED'
     };
 
-    addLog('BANK SIMULATOR -> BACKEND', `POST /webhooks/bank (${bankStatus})`, webhookPayload);
+    const targetLabel = sandboxMode ? 'BANK SIMULATOR -> SANDBOX' : 'BANK SIMULATOR -> BACKEND';
+    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
+    addLog(targetLabel, `POST /webhooks/bank (${bankStatus})`, webhookPayload);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/webhooks/bank`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(webhookPayload),
-      });
+      let ok;
+      let updatedTx;
 
-      const updatedTx = await response.json();
-      setTransaction(updatedTx);
-      addLog('BACKEND -> FRONTEND', `Transaction Updated to: ${updatedTx.status}`, updatedTx);
-    } catch (error) {
+      if (sandboxMode) {
+        const res = await mockProcessWebhook(webhookPayload);
+        ok = res.ok;
+        updatedTx = res.data;
+      } else {
+        const response = await fetch(`${API_BASE_URL}/webhooks/bank`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(webhookPayload),
+        });
+        ok = response.ok;
+        updatedTx = await response.json();
+      }
+
+      if (!ok) {
+        addLog('BACKEND ERROR', updatedTx.message || 'Webhook processing failed', updatedTx);
+      } else {
+        setTransaction(updatedTx);
+        addLog(sourceLabel, `Transaction Updated to: ${updatedTx.status}`, updatedTx);
+      }
+    } catch {
       addLog('ERROR', 'Webhook call failed.');
     } finally {
       setLoading(false);
@@ -112,21 +178,61 @@ export default function App() {
   const handleRefund = async () => {
     if (!transaction) return;
     setLoading(true);
-    addLog('FRONTEND -> BACKEND', `POST /payments/${transaction.transactionId}/refund`);
+    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
+    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
+    addLog(targetLabel, `POST /payments/${transaction.transactionId}/refund`);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/payments/${transaction.transactionId}/refund`, {
-        method: 'POST',
-      });
-      const updatedTx = await response.json();
-      if (!response.ok) {
-        addLog('BACKEND ERROR', updatedTx.message || 'Refund rejected by State Machine', updatedTx);
+      let ok;
+      let updatedTx;
+
+      if (sandboxMode) {
+        const res = await mockRefundPayment(transaction.transactionId);
+        ok = res.ok;
+        updatedTx = res.data;
+      } else {
+        const response = await fetch(`${API_BASE_URL}/payments/${transaction.transactionId}/refund`, {
+          method: 'POST',
+        });
+        ok = response.ok;
+        updatedTx = await response.json();
+      }
+
+      if (!ok) {
+        addLog('STATE MACHINE REJECTED', updatedTx.message || 'Refund rejected by State Machine', updatedTx);
       } else {
         setTransaction(updatedTx);
-        addLog('BACKEND -> FRONTEND', `Refund Processed: ${updatedTx.status}`, updatedTx);
+        addLog(sourceLabel, `Refund Processed: ${updatedTx.status}`, updatedTx);
       }
-    } catch (error) {
+    } catch {
       addLog('ERROR', 'Refund request failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Step 4: Inspect Double-Entry Ledger Entries (GET /payments/{id}/ledger)
+  const handleFetchLedger = async () => {
+    if (!transaction) return;
+    setLoading(true);
+    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
+    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
+    addLog(targetLabel, `GET /payments/${transaction.transactionId}/ledger`);
+
+    try {
+      let entries;
+      if (sandboxMode) {
+        const res = await mockGetLedgerEntries(transaction.transactionId);
+        entries = res.data;
+      } else {
+        const response = await fetch(`${API_BASE_URL}/payments/${transaction.transactionId}/ledger`);
+        entries = await response.json();
+      }
+
+      setLedgerEntries(entries);
+      addLog(sourceLabel, `Loaded ${entries.length} double-entry ledger record(s)`, entries);
+    } catch {
+      addLog('ERROR', 'Failed to fetch ledger entries.');
     } finally {
       setLoading(false);
     }
@@ -135,6 +241,32 @@ export default function App() {
   return (
     <div style={styles.container}>
       <h1 style={styles.header}>💳 Payment Gateway LLD Sandbox</h1>
+
+      <div style={styles.modeBanner}>
+        <div>
+          <span style={sandboxMode ? styles.sandboxBadge : styles.liveBadge}>
+            {sandboxMode ? 'Interactive Browser Sandbox' : 'Spring Boot Backend'}
+          </span>
+          <span style={styles.modeDescription}>
+            {sandboxMode
+              ? 'Simulating Idempotency, Strategy, Adapter, State Machine & Double-Entry Ledger in-browser.'
+              : `Connected to ${API_BASE_URL}`}
+          </span>
+        </div>
+        <div style={styles.modeActions}>
+          <button onClick={toggleMode} style={styles.secondaryBtn}>
+            Switch to {sandboxMode ? 'Spring Boot API' : 'Browser Sandbox'}
+          </button>
+          <a
+            href="https://github.com/ytripathi/payment-gateway-lld"
+            target="_blank"
+            rel="noreferrer"
+            style={styles.repoLink}
+          >
+            View Source on GitHub ↗
+          </a>
+        </div>
+      </div>
 
       <div style={styles.grid}>
         {/* LEFT COLUMN: CHECKOUT UI */}
@@ -231,6 +363,7 @@ export default function App() {
             <div style={styles.statusBox}>
               <h3>Transaction State: <span style={getBadgeStyle(transaction.status)}>{transaction.status}</span></h3>
               <p><strong>TX ID:</strong> {transaction.transactionId}</p>
+              <p><strong>PSP Ref:</strong> {transaction.pspReferenceId}</p>
               <p><strong>Amount (Smallest Unit):</strong> {transaction.amount} {transaction.currency}</p>
 
               {/* Show Bank Simulator only when PENDING */}
@@ -257,12 +390,30 @@ export default function App() {
                 </div>
               )}
 
-              {/* Test State Pattern: Try refunding in any state */}
-              <div style={{ marginTop: '15px' }}>
+              {/* Test State Pattern & Double-Entry Ledger */}
+              <div style={{ ...styles.row, marginTop: '15px', flexWrap: 'wrap' }}>
                 <button onClick={handleRefund} style={styles.secondaryBtn}>
                   Test State Transition: Request Refund
                 </button>
+                <button onClick={handleFetchLedger} style={styles.secondaryBtn}>
+                  📒 View Double-Entry Ledger
+                </button>
               </div>
+
+              {ledgerEntries.length > 0 && (
+                <div style={styles.ledgerBox}>
+                  <h4 style={{ margin: '0 0 8px' }}>Double-Entry Ledger</h4>
+                  {ledgerEntries.map((entry) => (
+                    <div key={entry.id} style={styles.ledgerRow}>
+                      <span style={entry.type === 'DEBIT' ? styles.debitTag : styles.creditTag}>
+                        {entry.type}
+                      </span>
+                      <span style={{ flex: 1 }}>{entry.accountId}</span>
+                      <strong>{entry.amount} {transaction.currency}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -311,8 +462,14 @@ const getBadgeStyle = (status) => {
 
 const styles = {
   container: { fontFamily: 'system-ui, sans-serif', maxWidth: '1200px', margin: '0 auto', padding: '20px', backgroundColor: '#f8fafc', minHeight: '100vh' },
-  header: { textAlign: 'center', color: '#1e293b', marginBottom: '24px' },
-  grid: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' },
+  header: { textAlign: 'center', color: '#1e293b', marginBottom: '16px' },
+  modeBanner: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', backgroundColor: '#fff', padding: '12px 16px', borderRadius: '10px', marginBottom: '20px', border: '1px solid #e2e8f0' },
+  sandboxBadge: { backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '3px 10px', borderRadius: '999px', fontSize: '12px', fontWeight: 600, marginRight: '10px' },
+  liveBadge: { backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', padding: '3px 10px', borderRadius: '999px', fontSize: '12px', fontWeight: 600, marginRight: '10px' },
+  modeDescription: { fontSize: '13px', color: '#475569' },
+  modeActions: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
+  repoLink: { fontSize: '13px', color: '#2563eb', textDecoration: 'none', fontWeight: 600 },
+  grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '24px' },
   card: { backgroundColor: '#fff', padding: '24px', borderRadius: '12px', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' },
   rowBetween: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' },
   row: { display: 'flex', gap: '12px' },
@@ -325,6 +482,10 @@ const styles = {
   bankSimulator: { marginTop: '12px', padding: '12px', backgroundColor: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '6px' },
   approveBtn: { flex: 1, padding: '10px', backgroundColor: '#10b981', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' },
   declineBtn: { flex: 1, padding: '10px', backgroundColor: '#ef4444', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' },
+  ledgerBox: { marginTop: '14px', padding: '12px', backgroundColor: '#fff', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '13px' },
+  ledgerRow: { display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 0', borderBottom: '1px solid #f1f5f9' },
+  debitTag: { backgroundColor: '#fee2e2', color: '#b91c1c', padding: '2px 6px', borderRadius: '4px', fontSize: '11px', fontWeight: 700 },
+  creditTag: { backgroundColor: '#dcfce7', color: '#15803d', padding: '2px 6px', borderRadius: '4px', fontSize: '11px', fontWeight: 700 },
   logContainer: { height: '550px', overflowY: 'auto', backgroundColor: '#0f172a', color: '#e2e8f0', padding: '12px', borderRadius: '8px', fontSize: '12px' },
   logItem: { borderBottom: '1px solid #334155', paddingBottom: '8px', marginBottom: '8px' },
   logHeader: { color: '#38bdf8', marginBottom: '4px' },
