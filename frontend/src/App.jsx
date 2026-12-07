@@ -1,4 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import StateMachineDiagram from './components/StateMachineDiagram';
+import LedgerBalanceSheet from './components/LedgerBalanceSheet';
 import {
   mockInitiatePayment,
   mockProcessWebhook,
@@ -13,11 +15,16 @@ const IS_LOCALHOST =
   (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 const DEFAULT_SANDBOX_MODE = !CONFIGURED_API_URL && !IS_LOCALHOST;
 
+function formatAmount(minorUnits, currency = 'INR') {
+  return `${currency} ${(minorUnits / 100).toFixed(2)}`;
+}
+
 export default function App() {
   const [sandboxMode, setSandboxMode] = useState(DEFAULT_SANDBOX_MODE);
+  const [activeTab, setActiveTab] = useState('logs'); // 'logs' | 'transactions' | 'ledger'
 
   // Payment Form State
-  const [amount, setAmount] = useState(1500); // Stored in major unit in UI, converted to paise/cents for API
+  const [amount, setAmount] = useState(1500);
   const [currency] = useState('INR');
   const [paymentMethod, setPaymentMethod] = useState('CARD');
 
@@ -27,16 +34,20 @@ export default function App() {
   const [cvv, setCvv] = useState('123');
   const [upiId, setUpiId] = useState('user@okaxis');
 
-  // LLD Concepts State
+  // LLD & Session State
+  const seenTxIdsRef = useRef(new Set());
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
   const [transaction, setTransaction] = useState(null);
-  const [ledgerEntries, setLedgerEntries] = useState([]);
+  const [transactions, setTransactions] = useState([]);
+  const [allLedgerEntries, setAllLedgerEntries] = useState([]);
+  const [blockedTransition, setBlockedTransition] = useState(null);
+  const [activeScenario, setActiveScenario] = useState(null);
   const [loading, setLoading] = useState(false);
   const [logs, setLogs] = useState(() => [
     {
       time: new Date().toLocaleTimeString(),
       source: 'SYSTEM',
-      message: 'Sandbox initialized. Ready to process payments.',
+      message: 'Sandbox initialized. Try a 1-click LLD scenario above or submit a custom checkout.',
       data: null,
     },
   ]);
@@ -46,12 +57,179 @@ export default function App() {
     setLogs((prev) => [{ time, source, message, data }, ...prev]);
   };
 
-  // Generate a new Idempotency Key for a fresh order
+  const upsertTransaction = (tx) => {
+    setTransaction(tx);
+    setTransactions((prev) => {
+      const exists = prev.some((item) => item.transactionId === tx.transactionId);
+      if (exists) {
+        return prev.map((item) => (item.transactionId === tx.transactionId ? tx : item));
+      }
+      return [tx, ...prev];
+    });
+  };
+
+  const mergeLedgerEntries = (entries, txCurrency = 'INR') => {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    setAllLedgerEntries((prev) => {
+      const seen = new Set(prev.map((e) => e.id));
+      const fresh = entries
+        .filter((e) => !seen.has(e.id))
+        .map((e) => ({ ...e, currency: e.currency || txCurrency }));
+      return [...fresh, ...prev];
+    });
+  };
+
+  // Core API helpers (work identically in Sandbox & Spring Boot modes)
+  const callInitiatePayment = async (key, payload) => {
+    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
+    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
+    addLog(targetLabel, `POST /payments (Idempotency-Key: ${key})`, payload);
+
+    let ok;
+    let data;
+    if (sandboxMode) {
+      const res = await mockInitiatePayment(key, payload);
+      ok = res.ok;
+      data = res.data;
+    } else {
+      const response = await fetch(`${API_BASE_URL}/payments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': key,
+        },
+        body: JSON.stringify(payload),
+      });
+      ok = response.ok;
+      data = await response.json();
+    }
+
+    if (!ok) {
+      addLog('STRATEGY VALIDATION', data.message || 'Payment validation failed', data);
+      return { ok: false, data };
+    }
+
+    const alreadyExisted = seenTxIdsRef.current.has(data.transactionId);
+    seenTxIdsRef.current.add(data.transactionId);
+    setBlockedTransition(null);
+    upsertTransaction(data);
+    addLog(
+      alreadyExisted ? 'IDEMPOTENCY HIT' : sourceLabel,
+      alreadyExisted
+        ? `Duplicate Idempotency-Key detected — returned cached transaction ${data.transactionId.slice(0, 8)}… (${data.status}) without double charging!`
+        : `Created transaction in ${data.status} state (PSP Ref: ${data.pspReferenceId})`,
+      data
+    );
+    return { ok: true, data };
+  };
+
+  const syncLedgerForTransaction = async (tx) => {
+    let entries;
+    if (sandboxMode) {
+      const res = await mockGetLedgerEntries(tx.transactionId);
+      entries = res.data;
+    } else {
+      const response = await fetch(`${API_BASE_URL}/payments/${tx.transactionId}/ledger`);
+      entries = await response.json();
+    }
+    mergeLedgerEntries(entries, tx.currency);
+    addLog('LEDGER', `Recorded & synced ${entries.length} double-entry record(s) for tx ${tx.transactionId.slice(0, 8)}…`, entries);
+    return entries;
+  };
+
+  const callBankWebhook = async (tx, bankStatus) => {
+    const webhookPayload = {
+      transactionId: tx.transactionId,
+      pspReferenceId: `PSP_${Math.floor(Math.random() * 1000000)}`,
+      status: bankStatus,
+    };
+
+    const targetLabel = sandboxMode ? 'BANK SIMULATOR -> SANDBOX' : 'BANK SIMULATOR -> BACKEND';
+    addLog(targetLabel, `POST /webhooks/bank (${bankStatus})`, webhookPayload);
+
+    let ok;
+    let updatedTx;
+    if (sandboxMode) {
+      const res = await mockProcessWebhook(webhookPayload);
+      ok = res.ok;
+      updatedTx = res.data;
+    } else {
+      const response = await fetch(`${API_BASE_URL}/webhooks/bank`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(webhookPayload),
+      });
+      ok = response.ok;
+      updatedTx = await response.json();
+    }
+
+    if (!ok) {
+      addLog('ERROR', updatedTx.message || 'Webhook processing failed', updatedTx);
+      return { ok: false, data: updatedTx };
+    }
+
+    const wasAlreadyFinal = tx.status === 'SUCCESS' || tx.status === 'FAILED';
+    setBlockedTransition(null);
+    upsertTransaction(updatedTx);
+
+    if (wasAlreadyFinal) {
+      addLog(
+        'WEBHOOK IDEMPOTENCY',
+        `Ignored duplicate webhook (${bankStatus}) — transaction remained safely in ${updatedTx.status} state.`,
+        updatedTx
+      );
+    } else {
+      addLog('WEBHOOK', `State transitioned: ${tx.status} → ${updatedTx.status}`, updatedTx);
+      if (updatedTx.status === 'SUCCESS') {
+        await syncLedgerForTransaction(updatedTx);
+      }
+    }
+    return { ok: true, data: updatedTx };
+  };
+
+  const callRefund = async (tx) => {
+    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
+    addLog(targetLabel, `POST /payments/${tx.transactionId}/refund`);
+
+    let ok;
+    let updatedTx;
+    if (sandboxMode) {
+      const res = await mockRefundPayment(tx.transactionId);
+      ok = res.ok;
+      updatedTx = res.data;
+    } else {
+      const response = await fetch(`${API_BASE_URL}/payments/${tx.transactionId}/refund`, {
+        method: 'POST',
+      });
+      ok = response.ok;
+      updatedTx = await response.json();
+    }
+
+    if (!ok) {
+      const msg = updatedTx.message || `Cannot transition to REFUNDED from ${tx.status}`;
+      setBlockedTransition({
+        id: Date.now(),
+        from: tx.status,
+        to: 'REFUNDED',
+        message: msg,
+      });
+      addLog('STATE MACHINE BLOCKED', msg, updatedTx);
+      return { ok: false, data: updatedTx };
+    }
+
+    setBlockedTransition(null);
+    upsertTransaction(updatedTx);
+    addLog('STATE MACHINE', `Refund processed: ${tx.status} → ${updatedTx.status}`, updatedTx);
+    await syncLedgerForTransaction(updatedTx);
+    return { ok: true, data: updatedTx };
+  };
+
+  // UI Event Handlers
   const generateNewOrder = () => {
     const newKey = crypto.randomUUID();
     setIdempotencyKey(newKey);
     setTransaction(null);
-    setLedgerEntries([]);
+    setBlockedTransition(null);
     addLog('SYSTEM', `Generated new Idempotency-Key: ${newKey}`);
   };
 
@@ -59,7 +237,7 @@ export default function App() {
     const nextMode = !sandboxMode;
     setSandboxMode(nextMode);
     setTransaction(null);
-    setLedgerEntries([]);
+    setBlockedTransition(null);
     addLog(
       'SYSTEM',
       nextMode
@@ -68,56 +246,19 @@ export default function App() {
     );
   };
 
-  // Step 1: Initiate Payment (POST /payments)
   const handleInitiatePayment = async (e) => {
     e.preventDefault();
     setLoading(true);
-
-    // Convert to smallest currency unit (e.g., 1500 INR -> 150000 paise)
-    const amountInSmallestUnit = Math.round(Number(amount) * 100);
-
+    setActiveScenario(null);
     const payload = {
       merchantId: 'MERCH_001',
-      amount: amountInSmallestUnit,
+      amount: Math.round(Number(amount) * 100),
       currency,
       paymentMethod,
-      paymentDetails:
-        paymentMethod === 'CARD'
-          ? { cardNumber, expiry, cvv }
-          : { upiId },
+      paymentDetails: paymentMethod === 'CARD' ? { cardNumber, expiry, cvv } : { upiId },
     };
-
-    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
-    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
-    addLog(targetLabel, `POST /payments (Idempotency-Key: ${idempotencyKey})`, payload);
-
     try {
-      let ok;
-      let data;
-
-      if (sandboxMode) {
-        const res = await mockInitiatePayment(idempotencyKey, payload);
-        ok = res.ok;
-        data = res.data;
-      } else {
-        const response = await fetch(`${API_BASE_URL}/payments`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Idempotency-Key': idempotencyKey,
-          },
-          body: JSON.stringify(payload),
-        });
-        ok = response.ok;
-        data = await response.json();
-      }
-
-      if (!ok) {
-        addLog('VALIDATION ERROR', data.message || 'Payment validation failed', data);
-      } else {
-        setTransaction(data);
-        addLog(sourceLabel, `Response Status: ${data.status}`, data);
-      }
+      await callInitiatePayment(idempotencyKey, payload);
     } catch {
       addLog(
         'ERROR',
@@ -128,45 +269,11 @@ export default function App() {
     }
   };
 
-  // Step 2: Simulate Bank Webhook Callback (POST /webhooks/bank)
   const handleSimulateBankWebhook = async (bankStatus) => {
     if (!transaction) return;
     setLoading(true);
-
-    const webhookPayload = {
-      transactionId: transaction.transactionId,
-      pspReferenceId: `PSP_${Math.floor(Math.random() * 1000000)}`,
-      status: bankStatus, // 'SUCCESS' or 'FAILED'
-    };
-
-    const targetLabel = sandboxMode ? 'BANK SIMULATOR -> SANDBOX' : 'BANK SIMULATOR -> BACKEND';
-    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
-    addLog(targetLabel, `POST /webhooks/bank (${bankStatus})`, webhookPayload);
-
     try {
-      let ok;
-      let updatedTx;
-
-      if (sandboxMode) {
-        const res = await mockProcessWebhook(webhookPayload);
-        ok = res.ok;
-        updatedTx = res.data;
-      } else {
-        const response = await fetch(`${API_BASE_URL}/webhooks/bank`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(webhookPayload),
-        });
-        ok = response.ok;
-        updatedTx = await response.json();
-      }
-
-      if (!ok) {
-        addLog('BACKEND ERROR', updatedTx.message || 'Webhook processing failed', updatedTx);
-      } else {
-        setTransaction(updatedTx);
-        addLog(sourceLabel, `Transaction Updated to: ${updatedTx.status}`, updatedTx);
-      }
+      await callBankWebhook(transaction, bankStatus);
     } catch {
       addLog('ERROR', 'Webhook call failed.');
     } finally {
@@ -174,36 +281,11 @@ export default function App() {
     }
   };
 
-  // Step 3: Trigger Refund (Tests State Pattern transitions)
   const handleRefund = async () => {
     if (!transaction) return;
     setLoading(true);
-    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
-    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
-    addLog(targetLabel, `POST /payments/${transaction.transactionId}/refund`);
-
     try {
-      let ok;
-      let updatedTx;
-
-      if (sandboxMode) {
-        const res = await mockRefundPayment(transaction.transactionId);
-        ok = res.ok;
-        updatedTx = res.data;
-      } else {
-        const response = await fetch(`${API_BASE_URL}/payments/${transaction.transactionId}/refund`, {
-          method: 'POST',
-        });
-        ok = response.ok;
-        updatedTx = await response.json();
-      }
-
-      if (!ok) {
-        addLog('STATE MACHINE REJECTED', updatedTx.message || 'Refund rejected by State Machine', updatedTx);
-      } else {
-        setTransaction(updatedTx);
-        addLog(sourceLabel, `Refund Processed: ${updatedTx.status}`, updatedTx);
-      }
+      await callRefund(transaction);
     } catch {
       addLog('ERROR', 'Refund request failed.');
     } finally {
@@ -211,231 +293,491 @@ export default function App() {
     }
   };
 
-  // Step 4: Inspect Double-Entry Ledger Entries (GET /payments/{id}/ledger)
-  const handleFetchLedger = async () => {
-    if (!transaction) return;
+  // 1-Click Recruiter LLD Scenarios
+  const runScenario = async (scenarioId) => {
     setLoading(true);
-    const targetLabel = sandboxMode ? 'FRONTEND -> SANDBOX' : 'FRONTEND -> BACKEND';
-    const sourceLabel = sandboxMode ? 'SANDBOX -> FRONTEND' : 'BACKEND -> FRONTEND';
-    addLog(targetLabel, `GET /payments/${transaction.transactionId}/ledger`);
+    setActiveScenario(scenarioId);
+    setBlockedTransition(null);
 
     try {
-      let entries;
-      if (sandboxMode) {
-        const res = await mockGetLedgerEntries(transaction.transactionId);
-        entries = res.data;
-      } else {
-        const response = await fetch(`${API_BASE_URL}/payments/${transaction.transactionId}/ledger`);
-        entries = await response.json();
+      if (scenarioId === 'full-settlement') {
+        const key = crypto.randomUUID();
+        setIdempotencyKey(key);
+        setPaymentMethod('CARD');
+        setAmount(2500);
+        addLog('SCENARIO', '▶ Running: Full Payment + Bank Settlement + Double-Entry Ledger');
+        const initRes = await callInitiatePayment(key, {
+          merchantId: 'MERCH_001',
+          amount: 250000,
+          currency: 'INR',
+          paymentMethod: 'CARD',
+          paymentDetails: { cardNumber: '4111222233334444', expiry: '12/28', cvv: '123' },
+        });
+        if (initRes.ok) {
+          await callBankWebhook(initRes.data, 'SUCCESS');
+          setActiveTab('ledger');
+        }
+      } else if (scenarioId === 'idempotency-replay') {
+        const key = crypto.randomUUID();
+        setIdempotencyKey(key);
+        setPaymentMethod('UPI');
+        setAmount(999);
+        const payload = {
+          merchantId: 'MERCH_001',
+          amount: 99900,
+          currency: 'INR',
+          paymentMethod: 'UPI',
+          paymentDetails: { upiId: 'recruiter@okaxis' },
+        };
+        addLog('SCENARIO', '▶ Running: Idempotency Replay (sending 2 identical POST /payments calls)');
+        const first = await callInitiatePayment(key, payload);
+        if (first.ok) {
+          // Second call with the exact same Idempotency-Key
+          const second = await callInitiatePayment(key, payload);
+          if (second.ok && second.data.transactionId === first.data.transactionId) {
+            addLog(
+              'IDEMPOTENCY HIT',
+              `Verified! Both requests returned the exact same transactionId (${second.data.transactionId}). Zero duplicate charges.`
+            );
+          }
+          setActiveTab('logs');
+        }
+      } else if (scenarioId === 'invalid-state') {
+        const key = crypto.randomUUID();
+        setIdempotencyKey(key);
+        setPaymentMethod('CARD');
+        setAmount(1200);
+        addLog('SCENARIO', '▶ Running: Invalid State Transition (attempting Refund while PENDING)');
+        const initRes = await callInitiatePayment(key, {
+          merchantId: 'MERCH_001',
+          amount: 120000,
+          currency: 'INR',
+          paymentMethod: 'CARD',
+          paymentDetails: { cardNumber: '4111222233334444', expiry: '12/28', cvv: '123' },
+        });
+        if (initRes.ok) {
+          await callRefund(initRes.data);
+          setActiveTab('logs');
+        }
+      } else if (scenarioId === 'strategy-validation') {
+        const key = crypto.randomUUID();
+        setIdempotencyKey(key);
+        setPaymentMethod('UPI');
+        setUpiId('invalid-upi-missing-at');
+        addLog('SCENARIO', '▶ Running: Strategy Pattern Validation (invalid UPI ID format)');
+        await callInitiatePayment(key, {
+          merchantId: 'MERCH_001',
+          amount: 50000,
+          currency: 'INR',
+          paymentMethod: 'UPI',
+          paymentDetails: { upiId: 'invalid-upi-missing-at' },
+        });
+        setActiveTab('logs');
+      } else if (scenarioId === 'webhook-replay') {
+        const key = crypto.randomUUID();
+        setIdempotencyKey(key);
+        setPaymentMethod('CARD');
+        setAmount(1800);
+        addLog('SCENARIO', '▶ Running: Duplicate Webhook Idempotency (SUCCESS followed by stale FAILED webhook)');
+        const initRes = await callInitiatePayment(key, {
+          merchantId: 'MERCH_001',
+          amount: 180000,
+          currency: 'INR',
+          paymentMethod: 'CARD',
+          paymentDetails: { cardNumber: '4111222233334444', expiry: '12/28', cvv: '123' },
+        });
+        if (initRes.ok) {
+          const settled = await callBankWebhook(initRes.data, 'SUCCESS');
+          if (settled.ok) {
+            await callBankWebhook(settled.data, 'FAILED');
+          }
+          setActiveTab('logs');
+        }
       }
-
-      setLedgerEntries(entries);
-      addLog(sourceLabel, `Loaded ${entries.length} double-entry ledger record(s)`, entries);
     } catch {
-      addLog('ERROR', 'Failed to fetch ledger entries.');
+      addLog(
+        'ERROR',
+        `Scenario failed to connect to ${API_BASE_URL}. Switch to Browser Sandbox Mode or start Spring Boot locally.`
+      );
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div style={styles.container}>
-      <h1 style={styles.header}>💳 Payment Gateway LLD Sandbox</h1>
-
-      <div style={styles.modeBanner}>
-        <div>
-          <span style={sandboxMode ? styles.sandboxBadge : styles.liveBadge}>
-            {sandboxMode ? 'Interactive Browser Sandbox' : 'Spring Boot Backend'}
-          </span>
-          <span style={styles.modeDescription}>
-            {sandboxMode
-              ? 'Simulating Idempotency, Strategy, Adapter, State Machine & Double-Entry Ledger in-browser.'
-              : `Connected to ${API_BASE_URL}`}
-          </span>
-        </div>
-        <div style={styles.modeActions}>
-          <button onClick={toggleMode} style={styles.secondaryBtn}>
-            Switch to {sandboxMode ? 'Spring Boot API' : 'Browser Sandbox'}
-          </button>
-          <a
-            href="https://github.com/ytripathi/payment-gateway-lld"
-            target="_blank"
-            rel="noreferrer"
-            style={styles.repoLink}
-          >
-            View Source on GitHub ↗
-          </a>
-        </div>
-      </div>
-
-      <div style={styles.grid}>
-        {/* LEFT COLUMN: CHECKOUT UI */}
-        <div style={styles.card}>
-          <div style={styles.rowBetween}>
-            <h2>Checkout</h2>
-            <button onClick={generateNewOrder} style={styles.secondaryBtn}>
-              + New Order (Reset Key)
-            </button>
-          </div>
-
-          <div style={styles.idempotencyBox}>
-            <small><strong>Idempotency-Key:</strong> {idempotencyKey}</small>
-            <p style={{ margin: '4px 0 0', fontSize: '12px', color: '#555' }}>
-              Tip: Click "Pay Now" multiple times with the same key to test Idempotency!
+    <div style={styles.page}>
+      <div style={styles.container}>
+        {/* TOP HEADER */}
+        <header style={styles.header}>
+          <div>
+            <h1 style={styles.title}>💳 Payment Gateway LLD Sandbox</h1>
+            <p style={styles.subtitle}>
+              Interactive Low-Level Design showcase: <strong>Idempotency</strong> · <strong>Strategy</strong> · <strong>Adapter</strong> · <strong>State Machine</strong> · <strong>Double-Entry Ledger</strong>
             </p>
           </div>
+          <div style={styles.headerActions}>
+            <span style={sandboxMode ? styles.sandboxBadge : styles.liveBadge}>
+              {sandboxMode ? '● Browser Sandbox' : '● Spring Boot API'}
+            </span>
+            <button onClick={toggleMode} style={styles.secondaryBtn}>
+              Switch to {sandboxMode ? 'Spring Boot API' : 'Browser Sandbox'}
+            </button>
+            <a
+              href="https://github.com/ytripathi/payment-gateway-lld"
+              target="_blank"
+              rel="noreferrer"
+              style={styles.repoBtn}
+            >
+              GitHub Source ↗
+            </a>
+          </div>
+        </header>
 
-          <form onSubmit={handleInitiatePayment}>
-            <div style={styles.formGroup}>
-              <label>Amount ({currency})</label>
-              <input
-                type="number"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                style={styles.input}
-                required
-              />
-            </div>
+        {/* 1-CLICK LLD SCENARIOS BAR */}
+        <section style={styles.scenariosCard}>
+          <div style={styles.scenariosHeader}>
+            <span style={styles.scenariosLabel}>⚡ 1-Click LLD Scenarios (Try instantly)</span>
+            {activeScenario && (
+              <span style={styles.scenarioActiveTag}>Last run: {activeScenario}</span>
+            )}
+          </div>
+          <div style={styles.scenariosGrid}>
+            <button
+              className="scenario-btn"
+              disabled={loading}
+              onClick={() => runScenario('full-settlement')}
+            >
+              <strong style={styles.scenarioTitle}>✅ Full Settlement + Ledger</strong>
+              <span style={styles.scenarioDesc}>Pay → Approve → Double-Entry Ledger</span>
+            </button>
+            <button
+              className="scenario-btn"
+              disabled={loading}
+              onClick={() => runScenario('idempotency-replay')}
+            >
+              <strong style={styles.scenarioTitle}>🔁 Idempotency Replay</strong>
+              <span style={styles.scenarioDesc}>Send same key twice → 0 double charges</span>
+            </button>
+            <button
+              className="scenario-btn"
+              disabled={loading}
+              onClick={() => runScenario('invalid-state')}
+            >
+              <strong style={styles.scenarioTitle}>🛡️ Invalid State Transition</strong>
+              <span style={styles.scenarioDesc}>Refund PENDING tx → Blocked by State Pattern</span>
+            </button>
+            <button
+              className="scenario-btn"
+              disabled={loading}
+              onClick={() => runScenario('strategy-validation')}
+            >
+              <strong style={styles.scenarioTitle}>🎯 Strategy Validation</strong>
+              <span style={styles.scenarioDesc}>Invalid UPI VPA → Rejected pre-DB</span>
+            </button>
+            <button
+              className="scenario-btn"
+              disabled={loading}
+              onClick={() => runScenario('webhook-replay')}
+            >
+              <strong style={styles.scenarioTitle}>📬 Duplicate Webhook</strong>
+              <span style={styles.scenarioDesc}>Stale FAILED webhook ignored after SUCCESS</span>
+            </button>
+          </div>
+        </section>
 
-            <div style={styles.formGroup}>
-              <label>Payment Method (Strategy Pattern)</label>
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value)}
-                style={styles.input}
-              >
-                <option value="CARD">Credit / Debit Card</option>
-                <option value="UPI">UPI</option>
-              </select>
-            </div>
+        {/* LIVE STATE MACHINE DIAGRAM */}
+        <StateMachineDiagram
+          currentStatus={transaction?.status || null}
+          blockedTransition={blockedTransition}
+        />
 
-            {paymentMethod === 'CARD' ? (
-              <>
-                <div style={styles.formGroup}>
-                  <label>Card Number</label>
-                  <input
-                    type="text"
-                    value={cardNumber}
-                    onChange={(e) => setCardNumber(e.target.value)}
-                    style={styles.input}
-                  />
+        {/* MAIN 2-COLUMN WORKSPACE */}
+        <div style={styles.grid}>
+          {/* LEFT COLUMN: CHECKOUT + ACTIVE TRANSACTION */}
+          <div style={styles.column}>
+            <div style={styles.card}>
+              <div style={styles.rowBetween}>
+                <h2 style={styles.cardTitle}>Checkout</h2>
+                <button onClick={generateNewOrder} style={styles.secondaryBtn}>
+                  + New Order (Reset Key)
+                </button>
+              </div>
+
+              <div style={styles.idempotencyBox}>
+                <div style={styles.idempotencyTop}>
+                  <span style={styles.monoLabel}>Idempotency-Key</span>
+                  <span style={styles.monoValue}>{idempotencyKey}</span>
                 </div>
+                <p style={{ marginTop: '4px', fontSize: '12px', color: '#475569' }}>
+                  Click <strong>Pay</strong> multiple times with this same key to verify idempotent caching.
+                </p>
+              </div>
+
+              <form onSubmit={handleInitiatePayment}>
                 <div style={styles.row}>
-                  <div style={{ flex: 1 }}>
-                    <label>Expiry</label>
+                  <div style={{ ...styles.formGroup, flex: 1 }}>
+                    <label style={styles.label}>Amount ({currency})</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={amount}
+                      onChange={(e) => setAmount(e.target.value)}
+                      style={styles.input}
+                      required
+                    />
+                  </div>
+                  <div style={{ ...styles.formGroup, flex: 1 }}>
+                    <label style={styles.label}>Method (Strategy Pattern)</label>
+                    <select
+                      value={paymentMethod}
+                      onChange={(e) => setPaymentMethod(e.target.value)}
+                      style={styles.input}
+                    >
+                      <option value="CARD">Credit / Debit Card</option>
+                      <option value="UPI">UPI</option>
+                    </select>
+                  </div>
+                </div>
+
+                {paymentMethod === 'CARD' ? (
+                  <>
+                    <div style={styles.formGroup}>
+                      <label style={styles.label}>Card Number</label>
+                      <input
+                        type="text"
+                        value={cardNumber}
+                        onChange={(e) => setCardNumber(e.target.value)}
+                        style={styles.input}
+                      />
+                    </div>
+                    <div style={styles.row}>
+                      <div style={{ ...styles.formGroup, flex: 1 }}>
+                        <label style={styles.label}>Expiry</label>
+                        <input
+                          type="text"
+                          value={expiry}
+                          onChange={(e) => setExpiry(e.target.value)}
+                          style={styles.input}
+                        />
+                      </div>
+                      <div style={{ ...styles.formGroup, flex: 1 }}>
+                        <label style={styles.label}>CVV</label>
+                        <input
+                          type="password"
+                          value={cvv}
+                          onChange={(e) => setCvv(e.target.value)}
+                          style={styles.input}
+                        />
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div style={styles.formGroup}>
+                    <label style={styles.label}>UPI ID (e.g. user@okaxis)</label>
                     <input
                       type="text"
-                      value={expiry}
-                      onChange={(e) => setExpiry(e.target.value)}
+                      value={upiId}
+                      onChange={(e) => setUpiId(e.target.value)}
                       style={styles.input}
                     />
                   </div>
-                  <div style={{ flex: 1 }}>
-                    <label>CVV</label>
-                    <input
-                      type="password"
-                      value={cvv}
-                      onChange={(e) => setCvv(e.target.value)}
-                      style={styles.input}
-                    />
+                )}
+
+                <button type="submit" disabled={loading} style={styles.primaryBtn}>
+                  {loading ? 'Processing...' : `Pay ${currency} ${amount}`}
+                </button>
+              </form>
+
+              {/* ACTIVE TRANSACTION CONTROLS */}
+              {transaction && (
+                <div style={styles.statusBox}>
+                  <div style={styles.rowBetween}>
+                    <h3 style={{ fontSize: '15px' }}>
+                      Active Transaction
+                    </h3>
+                    <span style={getBadgeStyle(transaction.status)}>{transaction.status}</span>
+                  </div>
+
+                  <div style={styles.metaGrid}>
+                    <div>
+                      <span style={styles.metaKey}>Transaction ID</span>
+                      <div style={styles.metaVal}>{transaction.transactionId}</div>
+                    </div>
+                    <div>
+                      <span style={styles.metaKey}>PSP Reference</span>
+                      <div style={styles.metaVal}>{transaction.pspReferenceId}</div>
+                    </div>
+                    <div>
+                      <span style={styles.metaKey}>Amount</span>
+                      <div style={styles.metaVal}>
+                        {formatAmount(transaction.amount, transaction.currency)}{' '}
+                        <span style={{ color: '#64748b', fontSize: '11px' }}>({transaction.amount} minor)</span>
+                      </div>
+                    </div>
+                    <div>
+                      <span style={styles.metaKey}>Method</span>
+                      <div style={styles.metaVal}>{transaction.paymentMethod}</div>
+                    </div>
+                  </div>
+
+                  {/* Mock Bank Webhook Simulator */}
+                  {transaction.status === 'PENDING' && (
+                    <div style={styles.bankSimulator}>
+                      <h4 style={{ fontSize: '13px', marginBottom: '4px' }}>
+                        🏦 Mock Bank / PSP Webhook Callback
+                      </h4>
+                      <p style={{ fontSize: '12px', color: '#78350f', marginBottom: '10px' }}>
+                        Gateway is waiting asynchronously for the bank&apos;s webhook. Simulate the bank response:
+                      </p>
+                      <div style={styles.row}>
+                        <button
+                          onClick={() => handleSimulateBankWebhook('SUCCESS')}
+                          disabled={loading}
+                          style={styles.approveBtn}
+                        >
+                          ✅ Approve (SUCCESS)
+                        </button>
+                        <button
+                          onClick={() => handleSimulateBankWebhook('FAILED')}
+                          disabled={loading}
+                          style={styles.declineBtn}
+                        >
+                          ❌ Decline (FAILED)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* State Pattern Refund & Ledger Controls */}
+                  <div style={{ ...styles.row, marginTop: '12px', flexWrap: 'wrap' }}>
+                    <button onClick={handleRefund} disabled={loading} style={styles.secondaryBtn}>
+                      ↩ Request Refund (State Guard)
+                    </button>
+                    <button
+                      onClick={() => setActiveTab('ledger')}
+                      style={styles.secondaryBtn}
+                    >
+                      📒 Open Ledger Balance Sheet
+                    </button>
                   </div>
                 </div>
-              </>
-            ) : (
-              <div style={styles.formGroup}>
-                <label>UPI ID</label>
-                <input
-                  type="text"
-                  value={upiId}
-                  onChange={(e) => setUpiId(e.target.value)}
-                  style={styles.input}
-                />
+              )}
+            </div>
+          </div>
+
+          {/* RIGHT COLUMN: TABBED INSPECTOR */}
+          <div style={styles.card}>
+            <div style={styles.tabHeader}>
+              <div style={styles.tabList}>
+                <button
+                  className={`tab-btn ${activeTab === 'logs' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('logs')}
+                >
+                  Audit Logs <span style={styles.countPill}>{logs.length}</span>
+                </button>
+                <button
+                  className={`tab-btn ${activeTab === 'transactions' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('transactions')}
+                >
+                  Transactions <span style={styles.countPill}>{transactions.length}</span>
+                </button>
+                <button
+                  className={`tab-btn ${activeTab === 'ledger' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('ledger')}
+                >
+                  Double-Entry Ledger <span style={styles.countPill}>{allLedgerEntries.length}</span>
+                </button>
+              </div>
+              {activeTab === 'logs' && (
+                <button onClick={() => setLogs([])} style={styles.clearBtn}>
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {/* TAB 1: AUDIT LOGS */}
+            {activeTab === 'logs' && (
+              <div style={styles.logContainer}>
+                {logs.length === 0 ? (
+                  <div style={{ color: '#94a3b8', textAlign: 'center', padding: '40px 16px' }}>
+                    Logs cleared. Trigger a payment or scenario to see live request/response traces.
+                  </div>
+                ) : (
+                  logs.map((log, idx) => (
+                    <div key={idx} style={styles.logItem}>
+                      <div style={styles.logHeader}>
+                        <span style={getLogSourceStyle(log.source)}>{log.source}</span>
+                        <span style={styles.logTime}>{log.time}</span>
+                      </div>
+                      <div style={styles.logMessage}>{log.message}</div>
+                      {log.data && (
+                        <pre style={styles.pre}>{JSON.stringify(log.data, null, 2)}</pre>
+                      )}
+                    </div>
+                  ))
+                )}
               </div>
             )}
 
-            <button type="submit" disabled={loading} style={styles.primaryBtn}>
-              {loading ? 'Processing...' : `Pay ${currency} ${amount}`}
-            </button>
-          </form>
-
-          {/* TRANSACTION STATUS & BANK SIMULATOR */}
-          {transaction && (
-            <div style={styles.statusBox}>
-              <h3>Transaction State: <span style={getBadgeStyle(transaction.status)}>{transaction.status}</span></h3>
-              <p><strong>TX ID:</strong> {transaction.transactionId}</p>
-              <p><strong>PSP Ref:</strong> {transaction.pspReferenceId}</p>
-              <p><strong>Amount (Smallest Unit):</strong> {transaction.amount} {transaction.currency}</p>
-
-              {/* Show Bank Simulator only when PENDING */}
-              {transaction.status === 'PENDING' && (
-                <div style={styles.bankSimulator}>
-                  <h4>🏦 Mock Bank / PSP Simulator (Async Webhook)</h4>
-                  <p style={{ fontSize: '13px' }}>
-                    The gateway is waiting for the bank's webhook. Simulate the bank's response:
-                  </p>
-                  <div style={styles.row}>
-                    <button
-                      onClick={() => handleSimulateBankWebhook('SUCCESS')}
-                      style={styles.approveBtn}
-                    >
-                      ✅ Approve Payment
-                    </button>
-                    <button
-                      onClick={() => handleSimulateBankWebhook('FAILED')}
-                      style={styles.declineBtn}
-                    >
-                      ❌ Decline Payment
-                    </button>
+            {/* TAB 2: TRANSACTION HISTORY */}
+            {activeTab === 'transactions' && (
+              <div>
+                {transactions.length === 0 ? (
+                  <div style={styles.emptyPanel}>
+                    No transactions in this session yet. Submit a checkout or run a 1-click scenario to populate history.
                   </div>
-                </div>
-              )}
-
-              {/* Test State Pattern & Double-Entry Ledger */}
-              <div style={{ ...styles.row, marginTop: '15px', flexWrap: 'wrap' }}>
-                <button onClick={handleRefund} style={styles.secondaryBtn}>
-                  Test State Transition: Request Refund
-                </button>
-                <button onClick={handleFetchLedger} style={styles.secondaryBtn}>
-                  📒 View Double-Entry Ledger
-                </button>
-              </div>
-
-              {ledgerEntries.length > 0 && (
-                <div style={styles.ledgerBox}>
-                  <h4 style={{ margin: '0 0 8px' }}>Double-Entry Ledger</h4>
-                  {ledgerEntries.map((entry) => (
-                    <div key={entry.id} style={styles.ledgerRow}>
-                      <span style={entry.type === 'DEBIT' ? styles.debitTag : styles.creditTag}>
-                        {entry.type}
-                      </span>
-                      <span style={{ flex: 1 }}>{entry.accountId}</span>
-                      <strong>{entry.amount} {transaction.currency}</strong>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* RIGHT COLUMN: LLD AUDIT LOGS */}
-        <div style={styles.card}>
-          <div style={styles.rowBetween}>
-            <h2>System & Network Logs</h2>
-            <button onClick={() => setLogs([])} style={styles.secondaryBtn}>Clear</button>
-          </div>
-          <div style={styles.logContainer}>
-            {logs.map((log, idx) => (
-              <div key={idx} style={styles.logItem}>
-                <div style={styles.logHeader}>
-                  <span>[{log.time}] <strong>{log.source}</strong></span>
-                </div>
-                <div>{log.message}</div>
-                {log.data && (
-                  <pre style={styles.pre}>{JSON.stringify(log.data, null, 2)}</pre>
+                ) : (
+                  <div style={styles.tableWrap}>
+                    <table style={styles.table}>
+                      <thead>
+                        <tr>
+                          <th style={styles.th}>TX ID</th>
+                          <th style={styles.th}>Method</th>
+                          <th style={styles.th}>Amount</th>
+                          <th style={styles.th}>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {transactions.map((tx) => {
+                          const isSelected = transaction?.transactionId === tx.transactionId;
+                          return (
+                            <tr
+                              key={tx.transactionId}
+                              className="tx-row"
+                              onClick={() => {
+                                setTransaction(tx);
+                                setBlockedTransition(null);
+                              }}
+                              style={{
+                                ...styles.tr,
+                                backgroundColor: isSelected ? '#eff6ff' : undefined,
+                              }}
+                            >
+                              <td style={{ ...styles.td, fontFamily: 'ui-monospace, monospace', fontSize: '12px' }}>
+                                {tx.transactionId.slice(0, 8)}…
+                              </td>
+                              <td style={styles.td}>{tx.paymentMethod}</td>
+                              <td style={{ ...styles.td, fontWeight: 600 }}>
+                                {formatAmount(tx.amount, tx.currency)}
+                              </td>
+                              <td style={styles.td}>
+                                <span style={getBadgeStyle(tx.status, true)}>{tx.status}</span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    <p style={{ fontSize: '12px', color: '#64748b', padding: '10px 12px', margin: 0 }}>
+                      Tip: Click any row to load it into the State Machine diagram and Active Transaction panel.
+                    </p>
+                  </div>
                 )}
               </div>
-            ))}
+            )}
+
+            {/* TAB 3: DOUBLE-ENTRY LEDGER BALANCE SHEET */}
+            {activeTab === 'ledger' && <LedgerBalanceSheet entries={allLedgerEntries} />}
           </div>
         </div>
       </div>
@@ -443,51 +785,402 @@ export default function App() {
   );
 }
 
-const getBadgeStyle = (status) => {
+const getBadgeStyle = (status, small = false) => {
   const colors = {
-    INITIATED: '#6c757d',
-    PENDING: '#f59e0b',
-    SUCCESS: '#10b981',
-    FAILED: '#ef4444',
-    REFUNDED: '#6366f1',
+    INITIATED: '#64748b',
+    PENDING: '#d97706',
+    SUCCESS: '#059669',
+    FAILED: '#dc2626',
+    REFUNDED: '#4f46e5',
   };
   return {
-    backgroundColor: colors[status] || '#333',
+    backgroundColor: colors[status] || '#334155',
     color: '#fff',
-    padding: '3px 8px',
+    padding: small ? '2px 7px' : '3px 10px',
+    borderRadius: '999px',
+    fontSize: small ? '11px' : '12px',
+    fontWeight: 700,
+    letterSpacing: '0.02em',
+  };
+};
+
+const getLogSourceStyle = (source) => {
+  const palette = {
+    'IDEMPOTENCY HIT': { bg: '#1e3a8a', color: '#93c5fd' },
+    'STATE MACHINE BLOCKED': { bg: '#7f1d1d', color: '#fca5a5' },
+    'STRATEGY VALIDATION': { bg: '#7c2d12', color: '#fdba74' },
+    'WEBHOOK IDEMPOTENCY': { bg: '#581c87', color: '#d8b4fe' },
+    LEDGER: { bg: '#064e3b', color: '#6ee7b7' },
+    SCENARIO: { bg: '#312e81', color: '#c7d2fe' },
+    ERROR: { bg: '#7f1d1d', color: '#fca5a5' },
+  };
+  const match = palette[source] || { bg: '#1e293b', color: '#38bdf8' };
+  return {
+    backgroundColor: match.bg,
+    color: match.color,
+    padding: '2px 7px',
     borderRadius: '4px',
-    fontSize: '14px',
+    fontSize: '11px',
+    fontWeight: 700,
   };
 };
 
 const styles = {
-  container: { fontFamily: 'system-ui, sans-serif', maxWidth: '1200px', margin: '0 auto', padding: '20px', backgroundColor: '#f8fafc', minHeight: '100vh' },
-  header: { textAlign: 'center', color: '#1e293b', marginBottom: '16px' },
-  modeBanner: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', backgroundColor: '#fff', padding: '12px 16px', borderRadius: '10px', marginBottom: '20px', border: '1px solid #e2e8f0' },
-  sandboxBadge: { backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '3px 10px', borderRadius: '999px', fontSize: '12px', fontWeight: 600, marginRight: '10px' },
-  liveBadge: { backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', padding: '3px 10px', borderRadius: '999px', fontSize: '12px', fontWeight: 600, marginRight: '10px' },
-  modeDescription: { fontSize: '13px', color: '#475569' },
-  modeActions: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
-  repoLink: { fontSize: '13px', color: '#2563eb', textDecoration: 'none', fontWeight: 600 },
-  grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '24px' },
-  card: { backgroundColor: '#fff', padding: '24px', borderRadius: '12px', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' },
-  rowBetween: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' },
-  row: { display: 'flex', gap: '12px' },
-  idempotencyBox: { backgroundColor: '#f1f5f9', padding: '10px', borderRadius: '6px', marginBottom: '16px', wordBreak: 'break-all' },
-  formGroup: { marginBottom: '14px' },
-  input: { width: '100%', padding: '10px', marginTop: '4px', borderRadius: '6px', border: '1px solid #cbd5e1', boxSizing: 'border-box' },
-  primaryBtn: { width: '100%', padding: '12px', backgroundColor: '#2563eb', color: '#fff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: 'bold', cursor: 'pointer', marginTop: '8px' },
-  secondaryBtn: { padding: '6px 12px', backgroundColor: '#e2e8f0', color: '#1e293b', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' },
-  statusBox: { marginTop: '20px', padding: '16px', border: '1px solid #e2e8f0', borderRadius: '8px', backgroundColor: '#f8fafc' },
-  bankSimulator: { marginTop: '12px', padding: '12px', backgroundColor: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '6px' },
-  approveBtn: { flex: 1, padding: '10px', backgroundColor: '#10b981', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' },
-  declineBtn: { flex: 1, padding: '10px', backgroundColor: '#ef4444', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' },
-  ledgerBox: { marginTop: '14px', padding: '12px', backgroundColor: '#fff', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '13px' },
-  ledgerRow: { display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 0', borderBottom: '1px solid #f1f5f9' },
-  debitTag: { backgroundColor: '#fee2e2', color: '#b91c1c', padding: '2px 6px', borderRadius: '4px', fontSize: '11px', fontWeight: 700 },
-  creditTag: { backgroundColor: '#dcfce7', color: '#15803d', padding: '2px 6px', borderRadius: '4px', fontSize: '11px', fontWeight: 700 },
-  logContainer: { height: '550px', overflowY: 'auto', backgroundColor: '#0f172a', color: '#e2e8f0', padding: '12px', borderRadius: '8px', fontSize: '12px' },
-  logItem: { borderBottom: '1px solid #334155', paddingBottom: '8px', marginBottom: '8px' },
-  logHeader: { color: '#38bdf8', marginBottom: '4px' },
-  pre: { backgroundColor: '#1e293b', padding: '8px', borderRadius: '4px', overflowX: 'auto', margin: '4px 0 0' },
+  page: {
+    minHeight: '100vh',
+    backgroundColor: '#f1f5f9',
+    padding: '20px 16px 40px',
+  },
+  container: {
+    maxWidth: '1240px',
+    margin: '0 auto',
+  },
+  header: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: '14px',
+    marginBottom: '18px',
+  },
+  title: {
+    fontSize: '24px',
+    fontWeight: 800,
+    color: '#0f172a',
+    letterSpacing: '-0.02em',
+  },
+  subtitle: {
+    fontSize: '13px',
+    color: '#475569',
+    marginTop: '4px',
+  },
+  headerActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flexWrap: 'wrap',
+  },
+  sandboxBadge: {
+    backgroundColor: '#eff6ff',
+    color: '#1d4ed8',
+    border: '1px solid #bfdbfe',
+    padding: '5px 10px',
+    borderRadius: '999px',
+    fontSize: '12px',
+    fontWeight: 600,
+  },
+  liveBadge: {
+    backgroundColor: '#ecfdf5',
+    color: '#047857',
+    border: '1px solid #a7f3d0',
+    padding: '5px 10px',
+    borderRadius: '999px',
+    fontSize: '12px',
+    fontWeight: 600,
+  },
+  repoBtn: {
+    padding: '6px 12px',
+    backgroundColor: '#0f172a',
+    color: '#ffffff',
+    borderRadius: '8px',
+    fontSize: '12px',
+    fontWeight: 600,
+    textDecoration: 'none',
+  },
+  scenariosCard: {
+    backgroundColor: '#ffffff',
+    border: '1px solid #e2e8f0',
+    borderRadius: '12px',
+    padding: '14px 18px',
+    marginBottom: '16px',
+    boxShadow: '0 1px 3px rgba(15, 23, 42, 0.05)',
+  },
+  scenariosHeader: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: '10px',
+  },
+  scenariosLabel: {
+    fontSize: '13px',
+    fontWeight: 700,
+    color: '#0f172a',
+  },
+  scenarioActiveTag: {
+    fontSize: '11px',
+    color: '#2563eb',
+    backgroundColor: '#eff6ff',
+    padding: '2px 8px',
+    borderRadius: '999px',
+    fontWeight: 600,
+  },
+  scenariosGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+    gap: '10px',
+  },
+  scenarioTitle: {
+    fontSize: '13px',
+    color: '#0f172a',
+  },
+  scenarioDesc: {
+    fontSize: '11px',
+    color: '#64748b',
+  },
+  grid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))',
+    gap: '20px',
+    alignItems: 'start',
+  },
+  column: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '20px',
+  },
+  card: {
+    backgroundColor: '#ffffff',
+    border: '1px solid #e2e8f0',
+    borderRadius: '12px',
+    padding: '20px',
+    boxShadow: '0 1px 3px rgba(15, 23, 42, 0.05)',
+  },
+  cardTitle: {
+    fontSize: '17px',
+    fontWeight: 700,
+  },
+  rowBetween: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: '10px',
+    marginBottom: '14px',
+  },
+  row: {
+    display: 'flex',
+    gap: '10px',
+  },
+  idempotencyBox: {
+    backgroundColor: '#f8fafc',
+    border: '1px solid #e2e8f0',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    marginBottom: '14px',
+  },
+  idempotencyTop: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flexWrap: 'wrap',
+  },
+  monoLabel: {
+    fontSize: '11px',
+    fontWeight: 700,
+    textTransform: 'uppercase',
+    color: '#475569',
+  },
+  monoValue: {
+    fontFamily: 'ui-monospace, monospace',
+    fontSize: '12px',
+    color: '#0f172a',
+    backgroundColor: '#e2e8f0',
+    padding: '1px 6px',
+    borderRadius: '4px',
+    wordBreak: 'break-all',
+  },
+  formGroup: {
+    marginBottom: '12px',
+  },
+  label: {
+    display: 'block',
+    fontSize: '12px',
+    fontWeight: 600,
+    color: '#475569',
+    marginBottom: '4px',
+  },
+  input: {
+    width: '100%',
+    padding: '9px 10px',
+    borderRadius: '8px',
+    border: '1px solid #cbd5e1',
+  },
+  primaryBtn: {
+    width: '100%',
+    padding: '11px',
+    backgroundColor: '#2563eb',
+    color: '#ffffff',
+    border: 'none',
+    borderRadius: '8px',
+    fontSize: '15px',
+    fontWeight: 700,
+    cursor: 'pointer',
+    marginTop: '4px',
+  },
+  secondaryBtn: {
+    padding: '6px 12px',
+    backgroundColor: '#f1f5f9',
+    color: '#0f172a',
+    border: '1px solid #cbd5e1',
+    borderRadius: '8px',
+    cursor: 'pointer',
+    fontSize: '12px',
+    fontWeight: 600,
+  },
+  clearBtn: {
+    padding: '4px 10px',
+    backgroundColor: 'transparent',
+    color: '#64748b',
+    border: '1px solid #e2e8f0',
+    borderRadius: '6px',
+    cursor: 'pointer',
+    fontSize: '12px',
+  },
+  statusBox: {
+    marginTop: '18px',
+    padding: '14px',
+    border: '1px solid #cbd5e1',
+    borderRadius: '10px',
+    backgroundColor: '#f8fafc',
+  },
+  metaGrid: {
+    display: 'grid',
+    gridTemplateColumns: '1fr 1fr',
+    gap: '10px',
+    marginBottom: '12px',
+  },
+  metaKey: {
+    fontSize: '11px',
+    color: '#64748b',
+    fontWeight: 600,
+    textTransform: 'uppercase',
+  },
+  metaVal: {
+    fontSize: '12px',
+    fontFamily: 'ui-monospace, monospace',
+    color: '#0f172a',
+    wordBreak: 'break-all',
+    marginTop: '2px',
+  },
+  bankSimulator: {
+    marginTop: '10px',
+    padding: '12px',
+    backgroundColor: '#fffbeb',
+    border: '1px solid #fcd34d',
+    borderRadius: '8px',
+  },
+  approveBtn: {
+    flex: 1,
+    padding: '9px',
+    backgroundColor: '#059669',
+    color: '#fff',
+    border: 'none',
+    borderRadius: '8px',
+    cursor: 'pointer',
+    fontWeight: 700,
+    fontSize: '13px',
+  },
+  declineBtn: {
+    flex: 1,
+    padding: '9px',
+    backgroundColor: '#dc2626',
+    color: '#fff',
+    border: 'none',
+    borderRadius: '8px',
+    cursor: 'pointer',
+    fontWeight: 700,
+    fontSize: '13px',
+  },
+  tabHeader: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderBottom: '1px solid #e2e8f0',
+    marginBottom: '14px',
+    gap: '8px',
+  },
+  tabList: {
+    display: 'flex',
+    gap: '2px',
+    flexWrap: 'wrap',
+  },
+  countPill: {
+    backgroundColor: '#f1f5f9',
+    color: '#475569',
+    padding: '1px 6px',
+    borderRadius: '999px',
+    fontSize: '11px',
+    fontWeight: 700,
+  },
+  logContainer: {
+    height: '520px',
+    overflowY: 'auto',
+    backgroundColor: '#0f172a',
+    color: '#e2e8f0',
+    padding: '12px',
+    borderRadius: '8px',
+    fontSize: '12px',
+  },
+  logItem: {
+    borderBottom: '1px solid #1e293b',
+    paddingBottom: '10px',
+    marginBottom: '10px',
+  },
+  logHeader: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: '4px',
+  },
+  logTime: {
+    color: '#64748b',
+    fontSize: '11px',
+    fontFamily: 'ui-monospace, monospace',
+  },
+  logMessage: {
+    color: '#f1f5f9',
+    lineHeight: 1.45,
+  },
+  pre: {
+    backgroundColor: '#1e293b',
+    padding: '8px',
+    borderRadius: '6px',
+    overflowX: 'auto',
+    margin: '6px 0 0',
+    fontSize: '11px',
+    color: '#cbd5e1',
+  },
+  emptyPanel: {
+    padding: '40px 16px',
+    textAlign: 'center',
+    color: '#64748b',
+    backgroundColor: '#f8fafc',
+    borderRadius: '8px',
+    border: '1px dashed #cbd5e1',
+    fontSize: '13px',
+  },
+  tableWrap: {
+    border: '1px solid #e2e8f0',
+    borderRadius: '8px',
+    overflow: 'hidden',
+  },
+  table: {
+    width: '100%',
+    borderCollapse: 'collapse',
+    fontSize: '13px',
+  },
+  th: {
+    textAlign: 'left',
+    padding: '9px 10px',
+    backgroundColor: '#f8fafc',
+    borderBottom: '1px solid #e2e8f0',
+    fontSize: '11px',
+    textTransform: 'uppercase',
+    color: '#64748b',
+  },
+  tr: {
+    borderBottom: '1px solid #f1f5f9',
+  },
+  td: {
+    padding: '9px 10px',
+  },
 };
