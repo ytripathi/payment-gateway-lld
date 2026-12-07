@@ -3,6 +3,7 @@ package com.example.paymentgateway.service;
 import com.example.paymentgateway.dto.PaymentRequest;
 import com.example.paymentgateway.dto.PaymentResponse;
 import com.example.paymentgateway.dto.WebhookRequest;
+import com.example.paymentgateway.exception.IdempotencyConflictException;
 import com.example.paymentgateway.model.Transaction;
 import com.example.paymentgateway.model.TransactionStatus;
 import com.example.paymentgateway.pattern.adapter.PaymentProviderAdapter;
@@ -16,6 +17,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -32,11 +36,21 @@ public class PaymentService {
 
     @Transactional
     public PaymentResponse initiatePayment(String idempotencyKey, PaymentRequest request) {
-        // 1. Idempotency Check: Return existing transaction if key was already seen
+        validatePaymentRequest(idempotencyKey, request);
+        String requestHash = computeRequestHash(request);
+
+        // 1. Idempotency Check: Return cached response if payload matches, or reject with 409 Conflict if mismatched
         Optional<Transaction> existingTx = transactionRepository.findByIdempotencyKey(idempotencyKey);
         if (existingTx.isPresent()) {
+            Transaction existing = existingTx.get();
+            if (!existing.getRequestHash().equals(requestHash)) {
+                log.warn("[Idempotency] Conflict for key={}: payload fingerprint mismatch.", idempotencyKey);
+                throw new IdempotencyConflictException(
+                        "Idempotency-Key '" + idempotencyKey + "' was already used with different payment parameters"
+                );
+            }
             log.info("[Idempotency] Duplicate request detected for key={}. Returning cached response.", idempotencyKey);
-            return PaymentResponse.fromEntity(existingTx.get());
+            return PaymentResponse.fromEntity(existing);
         }
 
         // 2. Strategy Pattern: Validate & tokenize payment details
@@ -47,9 +61,10 @@ public class PaymentService {
         // 3. Create Transaction in INITIATED state
         Transaction tx = Transaction.builder()
                 .idempotencyKey(idempotencyKey)
+                .requestHash(requestHash)
                 .merchantId(request.getMerchantId())
                 .amount(request.getAmount())
-                .currency(request.getCurrency())
+                .currency(request.getCurrency().toUpperCase())
                 .paymentMethod(request.getPaymentMethod().toUpperCase())
                 .status(TransactionStatus.INITIATED)
                 .build();
@@ -69,6 +84,9 @@ public class PaymentService {
 
     @Transactional
     public PaymentResponse processWebhook(WebhookRequest webhook) {
+        if (webhook == null || webhook.getTransactionId() == null) {
+            throw new IllegalArgumentException("Webhook transactionId is required");
+        }
         Transaction tx = transactionRepository.findById(webhook.getTransactionId())
                 .orElseThrow(() -> new IllegalArgumentException("Transaction not found: " + webhook.getTransactionId()));
 
@@ -108,5 +126,41 @@ public class PaymentService {
 
         tx = transactionRepository.save(tx);
         return PaymentResponse.fromEntity(tx);
+    }
+
+    private void validatePaymentRequest(String idempotencyKey, PaymentRequest request) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("Idempotency-Key header is required");
+        }
+        if (request == null) {
+            throw new IllegalArgumentException("Payment request body is required");
+        }
+        if (request.getMerchantId() == null || request.getMerchantId().isBlank()) {
+            throw new IllegalArgumentException("merchantId is required");
+        }
+        if (request.getAmount() == null || request.getAmount() <= 0) {
+            throw new IllegalArgumentException("Payment amount must be greater than zero");
+        }
+        if (request.getCurrency() == null || request.getCurrency().isBlank()) {
+            throw new IllegalArgumentException("currency is required");
+        }
+        if (request.getPaymentMethod() == null || request.getPaymentMethod().isBlank()) {
+            throw new IllegalArgumentException("paymentMethod is required");
+        }
+    }
+
+    private String computeRequestHash(PaymentRequest request) {
+        String canonical = String.join("|",
+                request.getMerchantId().trim(),
+                String.valueOf(request.getAmount()),
+                request.getCurrency().trim().toUpperCase(),
+                request.getPaymentMethod().trim().toUpperCase()
+        );
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(canonical.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception ex) {
+            throw new IllegalStateException("Failed to hash payment request", ex);
+        }
     }
 }

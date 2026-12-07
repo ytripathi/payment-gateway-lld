@@ -18,6 +18,9 @@ public class Transaction {
     private String idempotencyKey;
 
     @Column(nullable = false)
+    private String requestHash;
+
+    @Column(nullable = false)
     private String merchantId;
 
     @Column(nullable = false)

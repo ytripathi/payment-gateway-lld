@@ -1,18 +1,21 @@
 // In-browser mirror of the Spring Boot Payment Gateway LLD backend
-// (Idempotency, Strategy Pattern, Adapter Pattern, State Pattern, Double-Entry Ledger).
-// Used automatically on static deployments (e.g., GitHub Pages) when no live backend URL is configured.
+// (Idempotency + Conflict Detection, Strategy Pattern, Adapter Pattern, State Pattern,
+// HMAC-SHA256 Webhook Verification, Double-Entry Ledger).
+
+const WEBHOOK_SECRET = import.meta.env.VITE_WEBHOOK_SECRET || 'whsec_payment_gateway_lld_demo';
 
 const transactionsById = new Map();
 const transactionsByIdempotencyKey = new Map();
 const ledgerEntriesByTxId = new Map();
 
-function errorResponse(message) {
+function errorResponse(status, error, message) {
   return {
     ok: false,
-    status: 400,
+    status,
     data: {
       timestamp: new Date().toISOString(),
-      error: 'Bad Request',
+      status,
+      error,
       message,
     },
   };
@@ -33,6 +36,38 @@ function toPaymentResponse(tx) {
     status: tx.status,
     pspReferenceId: tx.pspReferenceId,
   };
+}
+
+function toHex(buffer) {
+  return Array.from(new Uint8Array(buffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function computeRequestHash(request) {
+  const canonical = [
+    String(request.merchantId || '').trim(),
+    String(request.amount),
+    String(request.currency || '').trim().toUpperCase(),
+    String(request.paymentMethod || '').trim().toUpperCase(),
+  ].join('|');
+  const encoded = new TextEncoder().encode(canonical);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return toHex(digest);
+}
+
+export async function computeWebhookSignature(webhook) {
+  const canonical = `${webhook.transactionId || ''}:${webhook.pspReferenceId || ''}:${String(webhook.status || '').toUpperCase()}`;
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(WEBHOOK_SECRET),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(canonical));
+  return toHex(sig);
 }
 
 // Strategy Pattern: Validation & Tokenization
@@ -139,9 +174,26 @@ function recordRefundSettlement(tx) {
 }
 
 export async function mockInitiatePayment(idempotencyKey, request) {
-  // 1. Idempotency Check
+  if (!idempotencyKey || !idempotencyKey.trim()) {
+    return errorResponse(400, 'Bad Request', 'Idempotency-Key header is required');
+  }
+  if (!request || !request.amount || request.amount <= 0) {
+    return errorResponse(400, 'Bad Request', 'Payment amount must be greater than zero');
+  }
+
+  const requestHash = await computeRequestHash(request);
+
+  // 1. Idempotency Check (with Stripe-style 409 Conflict detection on payload mismatch)
   if (transactionsByIdempotencyKey.has(idempotencyKey)) {
-    return okResponse(toPaymentResponse(transactionsByIdempotencyKey.get(idempotencyKey)));
+    const existing = transactionsByIdempotencyKey.get(idempotencyKey);
+    if (existing.requestHash !== requestHash) {
+      return errorResponse(
+        409,
+        'Conflict',
+        `Idempotency-Key '${idempotencyKey}' was already used with different payment parameters`
+      );
+    }
+    return okResponse(toPaymentResponse(existing));
   }
 
   try {
@@ -158,9 +210,10 @@ export async function mockInitiatePayment(idempotencyKey, request) {
     const tx = {
       transactionId: crypto.randomUUID(),
       idempotencyKey,
+      requestHash,
       merchantId: request.merchantId,
       amount: request.amount,
-      currency: request.currency,
+      currency: request.currency.toUpperCase(),
       paymentMethod: method,
       status: 'INITIATED',
       pspReferenceId: null,
@@ -177,14 +230,22 @@ export async function mockInitiatePayment(idempotencyKey, request) {
 
     return okResponse(toPaymentResponse(tx));
   } catch (err) {
-    return errorResponse(err.message);
+    return errorResponse(400, 'Bad Request', err.message);
   }
 }
 
-export async function mockProcessWebhook(webhook) {
+export async function mockProcessWebhook(webhook, providedSignature) {
+  if (!providedSignature || !providedSignature.trim()) {
+    return errorResponse(401, 'Unauthorized', 'Missing X-Webhook-Signature header');
+  }
+  const expectedSignature = await computeWebhookSignature(webhook);
+  if (providedSignature.trim().toLowerCase() !== expectedSignature) {
+    return errorResponse(401, 'Unauthorized', 'Invalid HMAC-SHA256 webhook signature');
+  }
+
   const tx = transactionsById.get(webhook.transactionId);
   if (!tx) {
-    return errorResponse(`Transaction not found: ${webhook.transactionId}`);
+    return errorResponse(400, 'Bad Request', `Transaction not found: ${webhook.transactionId}`);
   }
 
   // Idempotent webhook handling
@@ -206,14 +267,14 @@ export async function mockProcessWebhook(webhook) {
 
     return okResponse(toPaymentResponse(tx));
   } catch (err) {
-    return errorResponse(err.message);
+    return errorResponse(400, 'Bad Request', err.message);
   }
 }
 
 export async function mockRefundPayment(transactionId) {
   const tx = transactionsById.get(transactionId);
   if (!tx) {
-    return errorResponse(`Transaction not found: ${transactionId}`);
+    return errorResponse(400, 'Bad Request', `Transaction not found: ${transactionId}`);
   }
 
   try {
@@ -221,7 +282,7 @@ export async function mockRefundPayment(transactionId) {
     recordRefundSettlement(tx);
     return okResponse(toPaymentResponse(tx));
   } catch (err) {
-    return errorResponse(err.message);
+    return errorResponse(400, 'Bad Request', err.message);
   }
 }
 

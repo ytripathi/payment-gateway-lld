@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import StateMachineDiagram from './components/StateMachineDiagram';
 import LedgerBalanceSheet from './components/LedgerBalanceSheet';
 import {
+  computeWebhookSignature,
   mockInitiatePayment,
   mockProcessWebhook,
   mockRefundPayment,
@@ -86,10 +87,12 @@ export default function App() {
     addLog(targetLabel, `POST /payments (Idempotency-Key: ${key})`, payload);
 
     let ok;
+    let status;
     let data;
     if (sandboxMode) {
       const res = await mockInitiatePayment(key, payload);
       ok = res.ok;
+      status = res.status;
       data = res.data;
     } else {
       const response = await fetch(`${API_BASE_URL}/payments`, {
@@ -101,12 +104,14 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       ok = response.ok;
+      status = response.status;
       data = await response.json();
     }
 
     if (!ok) {
-      addLog('STRATEGY VALIDATION', data.message || 'Payment validation failed', data);
-      return { ok: false, data };
+      const label = status === 409 ? 'IDEMPOTENCY CONFLICT (409)' : 'STRATEGY VALIDATION';
+      addLog(label, data.message || 'Payment validation failed', data);
+      return { ok: false, status, data };
     }
 
     const alreadyExisted = seenTxIdsRef.current.has(data.transactionId);
@@ -137,35 +142,50 @@ export default function App() {
     return entries;
   };
 
-  const callBankWebhook = async (tx, bankStatus) => {
+  const callBankWebhook = async (tx, bankStatus, tamperSignature = false) => {
     const webhookPayload = {
       transactionId: tx.transactionId,
       pspReferenceId: `PSP_${Math.floor(Math.random() * 1000000)}`,
       status: bankStatus,
     };
 
+    const signature = tamperSignature
+      ? 'deadbeef_tampered_hmac_signature_0000'
+      : await computeWebhookSignature(webhookPayload);
+
     const targetLabel = sandboxMode ? 'BANK SIMULATOR -> SANDBOX' : 'BANK SIMULATOR -> BACKEND';
-    addLog(targetLabel, `POST /webhooks/bank (${bankStatus})`, webhookPayload);
+    addLog(
+      targetLabel,
+      `POST /webhooks/bank (${bankStatus}) | X-Webhook-Signature: ${signature.slice(0, 16)}…${tamperSignature ? ' [TAMPERED]' : ''}`,
+      webhookPayload
+    );
 
     let ok;
+    let status;
     let updatedTx;
     if (sandboxMode) {
-      const res = await mockProcessWebhook(webhookPayload);
+      const res = await mockProcessWebhook(webhookPayload, signature);
       ok = res.ok;
+      status = res.status;
       updatedTx = res.data;
     } else {
       const response = await fetch(`${API_BASE_URL}/webhooks/bank`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Webhook-Signature': signature,
+        },
         body: JSON.stringify(webhookPayload),
       });
       ok = response.ok;
+      status = response.status;
       updatedTx = await response.json();
     }
 
     if (!ok) {
-      addLog('ERROR', updatedTx.message || 'Webhook processing failed', updatedTx);
-      return { ok: false, data: updatedTx };
+      const label = status === 401 ? 'HMAC REJECTED (401)' : 'ERROR';
+      addLog(label, updatedTx.message || 'Webhook processing failed', updatedTx);
+      return { ok: false, status, data: updatedTx };
     }
 
     const wasAlreadyFinal = tx.status === 'SUCCESS' || tx.status === 'FAILED';
@@ -269,11 +289,11 @@ export default function App() {
     }
   };
 
-  const handleSimulateBankWebhook = async (bankStatus) => {
+  const handleSimulateBankWebhook = async (bankStatus, tamperSignature = false) => {
     if (!transaction) return;
     setLoading(true);
     try {
-      await callBankWebhook(transaction, bankStatus);
+      await callBankWebhook(transaction, bankStatus, tamperSignature);
     } catch {
       addLog('ERROR', 'Webhook call failed.');
     } finally {
@@ -393,6 +413,46 @@ export default function App() {
           }
           setActiveTab('logs');
         }
+      } else if (scenarioId === 'hmac-tamper') {
+        const key = crypto.randomUUID();
+        setIdempotencyKey(key);
+        setPaymentMethod('CARD');
+        setAmount(3100);
+        addLog('SCENARIO', '▶ Running: HMAC-SHA256 Webhook Tampering (spoofed signature → 401 Unauthorized)');
+        const initRes = await callInitiatePayment(key, {
+          merchantId: 'MERCH_001',
+          amount: 310000,
+          currency: 'INR',
+          paymentMethod: 'CARD',
+          paymentDetails: { cardNumber: '4111222233334444', expiry: '12/28', cvv: '123' },
+        });
+        if (initRes.ok) {
+          await callBankWebhook(initRes.data, 'SUCCESS', true);
+          setActiveTab('logs');
+        }
+      } else if (scenarioId === 'idempotency-conflict') {
+        const key = crypto.randomUUID();
+        setIdempotencyKey(key);
+        setPaymentMethod('UPI');
+        setAmount(1500);
+        addLog('SCENARIO', '▶ Running: Stripe-Style Idempotency Conflict (reusing key with different amount → 409 Conflict)');
+        const first = await callInitiatePayment(key, {
+          merchantId: 'MERCH_001',
+          amount: 150000,
+          currency: 'INR',
+          paymentMethod: 'UPI',
+          paymentDetails: { upiId: 'user@okaxis' },
+        });
+        if (first.ok) {
+          await callInitiatePayment(key, {
+            merchantId: 'MERCH_001',
+            amount: 999900,
+            currency: 'INR',
+            paymentMethod: 'UPI',
+            paymentDetails: { upiId: 'user@okaxis' },
+          });
+          setActiveTab('logs');
+        }
       }
     } catch {
       addLog(
@@ -477,10 +537,18 @@ export default function App() {
             <button
               className="scenario-btn"
               disabled={loading}
-              onClick={() => runScenario('webhook-replay')}
+              onClick={() => runScenario('idempotency-conflict')}
             >
-              <strong style={styles.scenarioTitle}>📬 Duplicate Webhook</strong>
-              <span style={styles.scenarioDesc}>Stale FAILED webhook ignored after SUCCESS</span>
+              <strong style={styles.scenarioTitle}>⚠️ Idempotency Conflict (409)</strong>
+              <span style={styles.scenarioDesc}>Same key, different amount → 409 Conflict</span>
+            </button>
+            <button
+              className="scenario-btn"
+              disabled={loading}
+              onClick={() => runScenario('hmac-tamper')}
+            >
+              <strong style={styles.scenarioTitle}>🔐 Tampered Webhook (401)</strong>
+              <span style={styles.scenarioDesc}>Invalid HMAC-SHA256 signature rejected</span>
             </button>
           </div>
         </section>
@@ -629,20 +697,27 @@ export default function App() {
                       <p style={{ fontSize: '12px', color: '#78350f', marginBottom: '10px' }}>
                         Gateway is waiting asynchronously for the bank&apos;s webhook. Simulate the bank response:
                       </p>
-                      <div style={styles.row}>
+                      <div style={{ ...styles.row, flexWrap: 'wrap' }}>
                         <button
                           onClick={() => handleSimulateBankWebhook('SUCCESS')}
                           disabled={loading}
                           style={styles.approveBtn}
                         >
-                          ✅ Approve (SUCCESS)
+                          ✅ Approve (Signed)
                         </button>
                         <button
                           onClick={() => handleSimulateBankWebhook('FAILED')}
                           disabled={loading}
                           style={styles.declineBtn}
                         >
-                          ❌ Decline (FAILED)
+                          ❌ Decline (Signed)
+                        </button>
+                        <button
+                          onClick={() => handleSimulateBankWebhook('SUCCESS', true)}
+                          disabled={loading}
+                          style={styles.tamperBtn}
+                        >
+                          🚫 Tamper HMAC (401)
                         </button>
                       </div>
                     </div>
@@ -807,6 +882,8 @@ const getBadgeStyle = (status, small = false) => {
 const getLogSourceStyle = (source) => {
   const palette = {
     'IDEMPOTENCY HIT': { bg: '#1e3a8a', color: '#93c5fd' },
+    'IDEMPOTENCY CONFLICT (409)': { bg: '#78350f', color: '#fde68a' },
+    'HMAC REJECTED (401)': { bg: '#881337', color: '#fda4af' },
     'STATE MACHINE BLOCKED': { bg: '#7f1d1d', color: '#fca5a5' },
     'STRATEGY VALIDATION': { bg: '#7c2d12', color: '#fdba74' },
     'WEBHOOK IDEMPOTENCY': { bg: '#581c87', color: '#d8b4fe' },
@@ -916,7 +993,7 @@ const styles = {
   },
   scenariosGrid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
     gap: '10px',
   },
   scenarioTitle: {
@@ -1083,6 +1160,17 @@ const styles = {
     flex: 1,
     padding: '9px',
     backgroundColor: '#dc2626',
+    color: '#fff',
+    border: 'none',
+    borderRadius: '8px',
+    cursor: 'pointer',
+    fontWeight: 700,
+    fontSize: '13px',
+  },
+  tamperBtn: {
+    flex: 1,
+    padding: '9px',
+    backgroundColor: '#7c2d12',
     color: '#fff',
     border: 'none',
     borderRadius: '8px',
